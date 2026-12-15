@@ -3,6 +3,7 @@
 *.shell-extension.zip
 
 # 本地开发环境和工具配置
+/dev.py
 .idea/
 .vscode/
 .codex/
