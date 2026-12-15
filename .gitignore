@@ -1,0 +1,23 @@
+# GNOME 扩展编译和打包产物
+/schemas/gschemas.compiled
+*.shell-extension.zip
+
+# 本地开发环境和工具配置
+.idea/
+.vscode/
+.codex/
+.agents/
+.aws/
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+
+# 日志、临时文件和系统缓存
+*.log
+*.swp
+*~
+.DS_Store
+Thumbs.db

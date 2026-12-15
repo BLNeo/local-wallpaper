@@ -1,0 +1,9 @@
+{
+  "name": "Local Wallpaper",
+  "description": "本地文件夹自动更换壁纸",
+  "uuid": "local-wallpaper@neo",
+  "settings-schema": "org.gnome.shell.extensions.local-wallpaper",
+  "shell-version": [
+    "51"
+  ]
+}
