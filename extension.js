@@ -17,7 +17,6 @@
  */
 
 import Gio from 'gi://Gio';
-import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
@@ -26,52 +25,7 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import VideoWallpaper from './videoWallpaper.js';
-
-const IMAGE_EXTENSIONS = new Set([
-    'avif', 'bmp', 'gif', 'jpeg', 'jpg', 'png', 'tif', 'tiff', 'webp',
-]);
-const VIDEO_EXTENSIONS = new Set(['mp4', 'm4v', 'mkv', 'webm', 'mov', 'avi', 'ogv']);
-
-const Indicator = GObject.registerClass(
-class Indicator extends PanelMenu.Button {
-    _init(iconFile, onNext, onPauseChanged) {
-        super._init(0.0, _('Local Wallpaper'));
-
-        this._onNext = onNext;
-        this._onPauseChanged = onPauseChanged;
-
-        this.add_child(new St.Icon({
-            gicon: new Gio.FileIcon({file: iconFile}),
-            style_class: 'system-status-icon',
-        }));
-
-        const nextItem = new PopupMenu.PopupMenuItem(_('下一张'));
-        nextItem.connect('activate', () => {
-            this._onNext();
-        });
-        this.menu.addMenuItem(nextItem);
-
-        this._isPaused = false;
-        this._pauseItem = new PopupMenu.PopupMenuItem(_('暂停自动更换'));
-        this._pauseItem.connect('activate', () => {
-            this._isPaused = !this._isPaused;
-            this._pauseItem.label.text = this._isPaused
-                ? _('开启自动更换')
-                : _('暂停自动更换');
-            this._onPauseChanged(this._isPaused);
-        });
-        this.menu.addMenuItem(this._pauseItem);
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        const settingsItem = new PopupMenu.PopupMenuItem(_('设置'));
-        settingsItem.connect('activate', () => {
-            this._openPreferences?.();
-        });
-        this.menu.addMenuItem(settingsItem);
-    }
-});
+const IMAGE_PATTERN = /\.(avif|bmp|gif|jpe?g|png|tiff?|webp)$/i;
 
 export default class LocalWallpaperExtension extends Extension {
     enable() {
@@ -84,23 +38,12 @@ export default class LocalWallpaperExtension extends Extension {
         });
         this._isPaused = false;
         this._timeoutId = 0;
-        this._currentVideoUri = null;
-        this._videoWallpaper = null;
-        this._notifyOnVideoError = false;
-        this._mediaFolderPath = null;
-        this._mediaCache = null;
-        this._mediaMonitor = null;
-        this._mediaMonitorChangedId = 0;
-
-        this._indicator = new Indicator(
-            this.dir.get_child('icon1.svg'),
-            () => this._setRandomWallpaper(true),
-            isPaused => this._setPaused(isPaused)
-        );
-        this._indicator._openPreferences = () => this.openPreferences();
+        this._indicator = this._createIndicator();
         Main.panel.addToStatusArea(this.uuid, this._indicator);
 
+        // 切换目录后立即更换壁纸，并从此刻重新计算轮播间隔。
         this._folderChangedId = this._settings.connect('changed::folder-path', () => {
+            this._clearFolder();
             this._setRandomWallpaper(true);
             this._restartTimer();
         });
@@ -113,10 +56,7 @@ export default class LocalWallpaperExtension extends Extension {
 
     disable() {
         this._stopTimer();
-        this._videoWallpaper?.destroy();
-        this._videoWallpaper = null;
-        this._stopMediaMonitor();
-        this._currentVideoUri = null;
+        this._clearFolder();
         this._settings.disconnect(this._folderChangedId);
         this._settings.disconnect(this._intervalChangedId);
         this._indicator.destroy();
@@ -126,9 +66,24 @@ export default class LocalWallpaperExtension extends Extension {
         this._interfaceSettings = null;
     }
 
-    _setPaused(isPaused) {
-        this._isPaused = isPaused;
-        this._restartTimer();
+    _createIndicator() {
+        const button = new PanelMenu.Button(0.0, _('Local Wallpaper'));
+        button.add_child(new St.Icon({
+            gicon: new Gio.FileIcon({file: this.dir.get_child('icon1.svg')}),
+            style_class: 'system-status-icon',
+        }));
+
+        const {menu} = button;
+        menu.addAction(_('下一张'), () => this._setRandomWallpaper(true));
+        // 暂停只影响定时轮播，仍可手动切换壁纸。
+        const pauseItem = menu.addAction(_('暂停自动更换'), () => {
+            this._isPaused = !this._isPaused;
+            pauseItem.label.text = this._isPaused ? _('开启自动更换') : _('暂停自动更换');
+            this._restartTimer();
+        });
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        menu.addAction(_('设置'), () => this.openPreferences());
+        return button;
     }
 
     _restartTimer() {
@@ -156,61 +111,46 @@ export default class LocalWallpaperExtension extends Extension {
         this._timeoutId = 0;
     }
 
+    // 自动轮播出错时不弹通知，避免反复打扰用户。
     _setRandomWallpaper(notifyOnError) {
         const folderPath = this._settings.get_string('folder-path');
         if (!folderPath) {
-            this._stopCurrentVideo();
             if (notifyOnError)
                 Main.notify(_('请先在“设置”中选择壁纸文件夹。'));
             return;
         }
 
-        let media;
+        let images;
         try {
-            media = this._getMedia(folderPath);
+            images = this._getImages(folderPath);
         } catch (error) {
-            this._stopCurrentVideo();
             logError(error, '[local-wallpaper] 无法读取壁纸文件夹');
             if (notifyOnError)
                 Main.notify(_('无法读取壁纸文件夹，请检查文件夹路径和权限。'));
             return;
         }
 
-        if (media.length === 0) {
-            this._stopCurrentVideo();
+        if (images.length === 0) {
             if (notifyOnError)
-                Main.notify(_('壁纸文件夹中没有找到支持的图片或视频。'));
+                Main.notify(_('壁纸文件夹中没有找到支持的图片。'));
             return;
         }
 
         const wallpaperKey = this._getActiveWallpaperKey();
-        const currentUri = this._currentVideoUri || this._backgroundSettings.get_string(wallpaperKey);
-        const differentMedia = media.filter(item => item.file.get_uri() !== currentUri);
-        const candidates = differentMedia.length > 0 ? differentMedia : media;
-        const item = candidates[Math.floor(Math.random() * candidates.length)];
+        const currentUri = this._backgroundSettings.get_string(wallpaperKey);
+        // 若抽到当前壁纸，随机向前移动 1 到 n−1 个位置，保证其余图片被选中的概率相同。
+        let index = Math.floor(Math.random() * images.length);
+        if (images[index] === currentUri) {
+            if (images.length === 1)
+                return;
+            const offset = 1 + Math.floor(Math.random() * (images.length - 1));
+            index = (index + offset) % images.length;
+        }
 
         try {
-            if (item.isVideo) {
-                if (this._currentVideoUri === item.file.get_uri())
-                    return;
-                this._notifyOnVideoError = notifyOnError;
-                if (!this._videoWallpaper) {
-                    this._videoWallpaper = new VideoWallpaper(error => {
-                        this._currentVideoUri = null;
-                        logError(error, '[local-wallpaper] 视频壁纸播放失败');
-                        if (this._notifyOnVideoError)
-                            Main.notify(_('视频壁纸播放失败'), error.message);
-                    });
-                }
-                this._currentVideoUri = item.file.get_uri();
-                this._videoWallpaper.play(item.file);
-            } else {
-                this._backgroundSettings.set_string(wallpaperKey, item.file.get_uri());
-                this._videoWallpaper?.stop();
-                this._currentVideoUri = null;
-            }
+            if (!this._backgroundSettings.set_string(wallpaperKey, images[index]))
+                throw new Error(_('无法写入系统壁纸设置。'));
         } catch (error) {
-            this._stopCurrentVideo();
             logError(error, '[local-wallpaper] 无法切换壁纸');
             if (notifyOnError)
                 Main.notify(_('无法切换壁纸'), error.message);
@@ -223,54 +163,41 @@ export default class LocalWallpaperExtension extends Extension {
             : 'picture-uri';
     }
 
-    _stopCurrentVideo() {
-        this._videoWallpaper?.stop();
-        this._currentVideoUri = null;
+    _clearFolder() {
+        this._imageCache = null;
+        if (this._imageMonitor) {
+            this._imageMonitor.disconnect(this._imageMonitorChangedId);
+            this._imageMonitor.cancel();
+            this._imageMonitor = null;
+        }
     }
 
-    _stopMediaMonitor() {
-        if (!this._mediaMonitor)
-            return;
-
-        this._mediaMonitor.disconnect(this._mediaMonitorChangedId);
-        this._mediaMonitor.cancel();
-        this._mediaMonitor = null;
-        this._mediaMonitorChangedId = 0;
-    }
-
-    _watchMediaFolder(folderPath) {
-        if (folderPath === this._mediaFolderPath)
-            return;
-
-        this._stopMediaMonitor();
-        this._mediaFolderPath = folderPath;
-        this._mediaCache = null;
-
+    _watchImageFolder(folder) {
         try {
-            this._mediaMonitor = Gio.File.new_for_path(folderPath).monitor_directory(
-                Gio.FileMonitorFlags.WATCH_MOVES,
-                null
-            );
-            this._mediaMonitorChangedId = this._mediaMonitor.connect('changed', () => {
-                this._mediaCache = null;
+            this._imageMonitor = folder.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
+            // 批量增删文件时只清空缓存，等下次切换壁纸再扫描。
+            this._imageMonitorChangedId = this._imageMonitor.connect('changed', () => {
+                this._imageCache = null;
             });
         } catch (error) {
             logError(error, '[local-wallpaper] 无法监视壁纸文件夹');
         }
     }
 
-    _getMedia(folderPath) {
-        this._watchMediaFolder(folderPath);
-        if (this._mediaCache)
-            return this._mediaCache;
+    _getImages(folderPath) {
+        // 空数组表示已扫描但没有图片，也可以复用。
+        if (this._imageCache)
+            return this._imageCache;
 
         const folder = Gio.File.new_for_path(folderPath);
+        if (!this._imageMonitor)
+            this._watchImageFolder(folder);
         const enumerator = folder.enumerate_children(
             'standard::name,standard::type',
             Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
             null
         );
-        const media = [];
+        const images = [];
 
         try {
             let info;
@@ -279,25 +206,17 @@ export default class LocalWallpaperExtension extends Extension {
                     continue;
 
                 const name = info.get_name();
-                if (name.startsWith('.'))
-                    continue;
-                const extension = name.includes('.')
-                    ? name.slice(name.lastIndexOf('.') + 1).toLowerCase()
-                    : '';
-                if (IMAGE_EXTENSIONS.has(extension) || VIDEO_EXTENSIONS.has(extension)) {
-                    media.push({
-                        file: folder.get_child(name),
-                        isVideo: VIDEO_EXTENSIONS.has(extension),
-                    });
-                }
+                if (!name.startsWith('.') && IMAGE_PATTERN.test(name))
+                    images.push(folder.get_child(name).get_uri());
             }
         } finally {
             enumerator.close(null);
         }
 
-        if (this._mediaMonitor)
-            this._mediaCache = media;
+        // 无法监视目录时不缓存，避免遗漏后续新增的图片。
+        if (this._imageMonitor)
+            this._imageCache = images;
 
-        return media;
+        return images;
     }
 }
